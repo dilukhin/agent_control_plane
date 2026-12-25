@@ -114,6 +114,10 @@ func resumeDigest(t *testing.T, s *core.Store, raw []byte, who handoffReader, gr
 	if err != nil {
 		t.Fatal(err)
 	}
+	// This experiment uses the project itself as the operation target.
+	if op.Descriptor.TargetRef != card.Project {
+		return handoffAnswer{}, ErrDenied
+	}
 	if op.State != state.OperationSucceeded {
 		return handoffAnswer{}, ErrUnavailable
 	}
@@ -138,7 +142,7 @@ func resumeDigest(t *testing.T, s *core.Store, raw []byte, who handoffReader, gr
 }
 
 func TestProjectHandoff(t *testing.T) {
-	for _, mode := range []string{"lost-reply", "save-failed", "unknown"} {
+	for _, mode := range []string{"lost-reply", "wrong-project", "save-failed", "unknown"} {
 		t.Run(mode, func(t *testing.T) {
 			check := func(err error) {
 				t.Helper()
@@ -155,6 +159,10 @@ func TestProjectHandoff(t *testing.T) {
 				Project: "fixture", Branch: "thread-b", Decision: "check digest", Base: "fixture-v1",
 				Expected: "verified SHA-256", Limit: "synthetic read only", Stop: "unverified",
 				Next: "review fixture-v2", Recipient: "dialogue-b", Task: "task", Operation: req.OperationID,
+			}
+			if mode == "wrong-project" {
+				// The card, its recorded digest and the grant all agree, but the operation belongs to fixture.
+				card.Project = "other"
 			}
 			raw, err := json.Marshal(card)
 			check(err)
@@ -187,13 +195,13 @@ func TestProjectHandoff(t *testing.T) {
 				if err := confirmDigest(s, req, out, stop); !errors.Is(err, stop) {
 					t.Fatalf("expected rollback, got %v", err)
 				}
-			case "lost-reply":
+			case "lost-reply", "wrong-project":
 				check(confirmDigest(s, req, out, nil))
 				task, err := s.GetTask(bg, card.Task)
 				check(err)
 				_, err = s.FinalizeTask(bg, task.ID, task.Revision, time.Now().UTC())
 				check(err)
-				if deliver(handoffAnswer{"sha256:" + out.Output, "comparison", card.Next}, true) != (handoffAnswer{}) {
+				if mode == "lost-reply" && deliver(handoffAnswer{"sha256:" + out.Output, "comparison", card.Next}, true) != (handoffAnswer{}) {
 					t.Fatal("A received the dropped reply")
 				}
 			}
@@ -217,7 +225,12 @@ func TestProjectHandoff(t *testing.T) {
 			if op.State != want || op.Revision != before.Revision || op.LeaseGeneration != 1 {
 				t.Fatalf("unexpected restored operation %+v", op)
 			}
-			if want == state.OperationSucceeded {
+			if mode == "wrong-project" {
+				refuse(b, raw, ErrDenied)
+				if sends != 0 || received != 0 {
+					t.Fatal("delivered a result across projects")
+				}
+			} else if want == state.OperationSucceeded {
 				answer, err := resumeDigest(t, s, raw, b, grants)
 				check(err)
 				got := deliver(answer, false)
